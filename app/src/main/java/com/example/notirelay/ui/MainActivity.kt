@@ -56,8 +56,8 @@ class MainActivity : AppCompatActivity() {
             Prefs.TransportType.BLUETOOTH -> binding.transportBluetooth.isChecked = true
         }
 
-        binding.btnStart.setOnClickListener { onStart() }
-        binding.btnStop.setOnClickListener { onStop() }
+        binding.btnStart.setOnClickListener { startRelay() }
+        binding.btnStop.setOnClickListener { stopRelay() }
         binding.btnNotificationAccess.setOnClickListener { openNotificationAccessSettings() }
         binding.btnAppFilter.setOnClickListener {
             startActivity(Intent(this, AppFilterActivity::class.java))
@@ -90,7 +90,7 @@ class MainActivity : AppCompatActivity() {
     private fun selectedRole(): Transport.Role =
         if (binding.roleSender.isChecked) Transport.Role.SENDER else Transport.Role.RECEIVER
 
-    private fun onStart() {
+    private fun startRelay() {
         val role = selectedRole()
 
         // El emisor necesita acceso a las notificaciones del sistema.
@@ -130,7 +130,7 @@ class MainActivity : AppCompatActivity() {
         ).show()
     }
 
-    private fun onStop() {
+    private fun stopRelay() {
         RelayForegroundService.stop(this)
         RelayManager.stop()
         updateButtons()
