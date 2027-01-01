@@ -1,6 +1,11 @@
 # NotiRelay
 
+[![Descargar APK](https://img.shields.io/badge/Descargar-APK-brightgreen?logo=android&logoColor=white)](https://github.com/Thejuan939/Pasanoti/releases/download/latest/NotiRelay-debug.apk)
+[![Build APK](https://github.com/Thejuan939/Pasanoti/actions/workflows/build-apk.yml/badge.svg?branch=main)](https://github.com/Thejuan939/Pasanoti/actions/workflows/build-apk.yml)
+
 App Android (Kotlin) que **reenvía las notificaciones de un celular a otro por la red WiFi local**, con descubrimiento automático de dispositivos (no hay que escribir IPs).
+
+> **📥 Descarga directa del APK:** [NotiRelay-debug.apk](https://github.com/Thejuan939/Pasanoti/releases/download/latest/NotiRelay-debug.apk) — instálalo en los dos celulares (permite "orígenes desconocidos"). El enlace sirve siempre la última versión compilada desde `main`.
 
 Un mismo APK hace los dos roles:
 
