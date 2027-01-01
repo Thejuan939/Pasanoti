@@ -5,8 +5,10 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
+import com.example.notirelay.core.ActiveNotifications
 import com.example.notirelay.core.Prefs
 import com.example.notirelay.core.RelayManager
+import com.example.notirelay.model.NotificationAction
 import com.example.notirelay.model.NotificationPayload
 import com.example.notirelay.transport.Transport
 
@@ -16,6 +18,9 @@ import com.example.notirelay.transport.Transport
  *
  * Solo reenvía cuando el dispositivo está en rol EMISOR y el relay está activo.
  * Ignora las notificaciones propias para evitar bucles.
+ *
+ * Además guarda cada notificación activa en [ActiveNotifications] para poder
+ * ejecutar sus acciones (PendingIntent) cuando el receptor lo solicite.
  */
 class NotiListenerService : NotificationListenerService() {
 
@@ -41,15 +46,43 @@ class NotiListenerService : NotificationListenerService() {
         // Descartar notificaciones vacías (grupos resumen, etc.)
         if (title.isBlank() && text.isBlank()) return
 
+        // Extraer las acciones (texto del botón, índice y si admite respuesta).
+        val actions = extractActions(sbn)
+
+        // Guardar la notificación activa para poder ejecutar sus acciones luego.
+        if (actions.isNotEmpty()) {
+            ActiveNotifications.put(sbn)
+        }
+
         val payload = NotificationPayload(
+            key = sbn.key,
             appLabel = appLabel(sbn.packageName),
             packageName = sbn.packageName,
             title = title,
             text = text,
             postedAt = sbn.postTime,
-            sourceDevice = Build.MODEL ?: "Celular"
+            sourceDevice = Build.MODEL ?: "Celular",
+            actions = actions
         )
         RelayManager.forward(payload)
+    }
+
+    override fun onNotificationRemoved(sbn: StatusBarNotification?) {
+        // Liberar la referencia cuando la notificación deja de estar activa.
+        sbn?.key?.let { ActiveNotifications.remove(it) }
+    }
+
+    private fun extractActions(sbn: StatusBarNotification): List<NotificationAction> {
+        val actions = sbn.notification?.actions ?: return emptyList()
+        return actions.mapIndexedNotNull { index, action ->
+            val label = action.title?.toString()?.trim().orEmpty()
+            if (label.isBlank()) return@mapIndexedNotNull null
+            NotificationAction(
+                index = index,
+                title = label,
+                hasRemoteInput = !action.remoteInputs.isNullOrEmpty()
+            )
+        }
     }
 
     private fun appLabel(pkg: String): String = try {

@@ -12,6 +12,7 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
+import androidx.core.app.RemoteInput
 import androidx.core.content.ContextCompat
 import com.example.notirelay.R
 import com.example.notirelay.core.HistoryStore
@@ -126,6 +127,7 @@ class RelayForegroundService : Service() {
     // -------------------------------------------------------------------
     private fun showRelayedNotification(payload: NotificationPayload) {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val notifId = Random.nextInt(1000, Int.MAX_VALUE)
 
         val title = buildString {
             append(payload.appLabel)
@@ -139,16 +141,53 @@ class RelayForegroundService : Service() {
             append("\n— vía ${payload.sourceDevice}")
         }
 
-        val notification = NotificationCompat.Builder(this, CHANNEL_RELAY)
+        val builder = NotificationCompat.Builder(this, CHANNEL_RELAY)
             .setContentTitle(title)
             .setContentText(payload.text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setSmallIcon(R.drawable.ic_stat_relay)
             .setAutoCancel(true)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .build()
 
-        nm.notify(Random.nextInt(1000, Int.MAX_VALUE), notification)
+        // Añadir un botón por cada acción reenviada. Al pulsarlo, ActionReceiver
+        // pedirá al emisor ejecutar esa acción (con texto si es una respuesta).
+        payload.actions.forEach { action ->
+            builder.addAction(buildActionButton(payload.key, action, notifId))
+        }
+
+        nm.notify(notifId, builder.build())
+    }
+
+    private fun buildActionButton(
+        key: String,
+        action: com.example.notirelay.model.NotificationAction,
+        notifId: Int
+    ): NotificationCompat.Action {
+        val intent = Intent(this, ActionReceiver::class.java).apply {
+            this.action = ActionReceiver.ACTION_RELAY
+            putExtra(ActionReceiver.EXTRA_KEY, key)
+            putExtra(ActionReceiver.EXTRA_INDEX, action.index)
+            putExtra(ActionReceiver.EXTRA_NOTIF_ID, notifId)
+        }
+        // requestCode único por (notifId, índice) para no colisionar PendingIntents.
+        val requestCode = (notifId * 31 + action.index) and 0x7fffffff
+        val mutabilityFlag =
+            if (action.hasRemoteInput) PendingIntent.FLAG_MUTABLE
+            else PendingIntent.FLAG_IMMUTABLE
+        val pending = PendingIntent.getBroadcast(
+            this, requestCode, intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or mutabilityFlag
+        )
+
+        val builder = NotificationCompat.Action.Builder(0, action.title, pending)
+        if (action.hasRemoteInput) {
+            builder.addRemoteInput(
+                RemoteInput.Builder(ActionReceiver.KEY_REPLY)
+                    .setLabel("Responder…")
+                    .build()
+            )
+        }
+        return builder.build()
     }
 
     private fun createChannels() {

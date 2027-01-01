@@ -7,7 +7,7 @@ import android.bluetooth.BluetoothServerSocket
 import android.bluetooth.BluetoothSocket
 import android.content.Context
 import android.util.Log
-import com.example.notirelay.model.NotificationPayload
+import com.example.notirelay.model.Envelope
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -23,17 +23,16 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
 
 /**
- * Transporte sobre Bluetooth clásico (RFCOMM).
+ * Transporte sobre Bluetooth clásico (RFCOMM), BIDIRECCIONAL.
  *
- *  - RECEPTOR: abre un BluetoothServerSocket con un UUID fijo y espera una
- *    conexión entrante. Por cada línea JSON recibida reconstruye la notificación.
+ *  - RECEPTOR: abre un BluetoothServerSocket con un UUID fijo y espera conexión.
+ *    Sobre el socket lee notificaciones y escribe peticiones de acción.
  *
  *  - EMISOR: recorre los dispositivos EMPAREJADOS buscando uno que acepte el
- *    UUID del servicio y abre un socket cliente RFCOMM.
+ *    UUID del servicio; sobre el socket escribe notificaciones y lee peticiones.
  *
  * Requisitos: los dos celulares deben estar emparejados previamente en los
- * Ajustes de Bluetooth del sistema. El protocolo (una notificación = una línea
- * JSON terminada en '\n') es idéntico al de [WifiTransport].
+ * Ajustes de Bluetooth. Protocolo: un [Envelope] JSON por línea, en ambos sentidos.
  *
  * Permisos: en Android 12+ requiere BLUETOOTH_CONNECT (y BLUETOOTH_SCAN para
  * listar emparejados). La UI solicita estos permisos antes de iniciar.
@@ -47,15 +46,17 @@ class BluetoothTransport(context: Context) : Transport {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     override var onState: ((Transport.State) -> Unit)? = null
-    override var onReceive: ((NotificationPayload) -> Unit)? = null
+    override var onMessage: ((Envelope) -> Unit)? = null
 
     private var role: Transport.Role? = null
 
     private var serverSocket: BluetoothServerSocket? = null
-    private var clientSocket: BluetoothSocket? = null
-    private var clientWriter: BufferedWriter? = null
-    private val outbox = ConcurrentLinkedQueue<NotificationPayload>()
-    private var senderJob: Job? = null
+    @Volatile
+    private var activeSocket: BluetoothSocket? = null
+    @Volatile
+    private var writer: BufferedWriter? = null
+    private val outbox = ConcurrentLinkedQueue<Envelope>()
+    private var connectJob: Job? = null
 
     override fun start(role: Transport.Role) {
         this.role = role
@@ -75,19 +76,64 @@ class BluetoothTransport(context: Context) : Transport {
 
     override fun stop() {
         runCatching { serverSocket?.close() }
-        runCatching { clientWriter?.close() }
-        runCatching { clientSocket?.close() }
+        runCatching { writer?.close() }
+        runCatching { activeSocket?.close() }
         serverSocket = null
-        clientSocket = null
-        clientWriter = null
-        senderJob?.cancel()
+        activeSocket = null
+        writer = null
+        connectJob?.cancel()
         scope.coroutineContext.cancel()
         onState?.invoke(Transport.State.Idle)
     }
 
-    override fun send(payload: NotificationPayload) {
-        if (role != Transport.Role.SENDER) return
-        outbox.add(payload)
+    override fun send(envelope: Envelope) {
+        outbox.add(envelope)
+    }
+
+    /**
+     * Gestiona una conexión RFCOMM establecida: lanza el bucle escritor (vacía
+     * outbox) y el lector (entrega cada Envelope por onMessage). Simétrico para
+     * emisor y receptor.
+     */
+    private fun serveConnection(socket: BluetoothSocket, peerName: String) {
+        activeSocket = socket
+        val w = BufferedWriter(OutputStreamWriter(socket.outputStream))
+        writer = w
+        onState?.invoke(Transport.State.Connected(peerName))
+
+        scope.launch {
+            try {
+                while (scope.isActive && socket.isConnected) {
+                    val msg = outbox.poll()
+                    if (msg != null) {
+                        w.write(msg.toJson())
+                        w.write("\n")
+                        w.flush()
+                    } else {
+                        Thread.sleep(80)
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Escritor Bluetooth detenido: ${e.message}")
+            }
+        }
+
+        try {
+            val reader = BufferedReader(InputStreamReader(socket.inputStream))
+            while (scope.isActive) {
+                val line = reader.readLine() ?: break
+                if (line.isBlank()) continue
+                Envelope.fromJson(line)?.let { onMessage?.invoke(it) }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Lector Bluetooth detenido: ${e.message}")
+        } finally {
+            runCatching { socket.close() }
+            if (activeSocket === socket) {
+                activeSocket = null
+                writer = null
+            }
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -101,7 +147,11 @@ class BluetoothTransport(context: Context) : Transport {
                 serverSocket = server
                 while (scope.isActive) {
                     val socket = server.accept() // bloquea hasta una conexión
-                    handleIncoming(socket)
+                    val peer = deviceName(socket.remoteDevice)
+                    scope.launch {
+                        serveConnection(socket, peer)
+                        if (scope.isActive) onState?.invoke(Transport.State.Advertising)
+                    }
                 }
             } catch (e: Exception) {
                 if (scope.isActive) {
@@ -112,32 +162,12 @@ class BluetoothTransport(context: Context) : Transport {
         }
     }
 
-    private fun handleIncoming(socket: BluetoothSocket) {
-        scope.launch {
-            val peer = deviceName(socket.remoteDevice)
-            onState?.invoke(Transport.State.Connected(peer))
-            try {
-                val reader = BufferedReader(InputStreamReader(socket.inputStream))
-                while (scope.isActive) {
-                    val line = reader.readLine() ?: break
-                    if (line.isBlank()) continue
-                    NotificationPayload.fromJson(line)?.let { onReceive?.invoke(it) }
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "Conexión Bluetooth cerrada: ${e.message}")
-            } finally {
-                runCatching { socket.close() }
-                if (scope.isActive) onState?.invoke(Transport.State.Advertising)
-            }
-        }
-    }
-
     // ---------------------------------------------------------------------
     // EMISOR
     // ---------------------------------------------------------------------
     private fun startSender() {
         onState?.invoke(Transport.State.Searching)
-        senderJob = scope.launch {
+        connectJob = scope.launch {
             val paired: Set<BluetoothDevice> = runCatching { adapter!!.bondedDevices }
                 .getOrDefault(emptySet())
             if (paired.isEmpty()) {
@@ -147,8 +177,6 @@ class BluetoothTransport(context: Context) : Transport {
                 return@launch
             }
 
-            // Intenta conectar a cada dispositivo emparejado hasta que uno acepte
-            // el UUID del servicio (el receptor que tiene la app escuchando).
             for (device in paired) {
                 if (!scope.isActive) return@launch
                 val socket = runCatching {
@@ -158,7 +186,8 @@ class BluetoothTransport(context: Context) : Transport {
                 try {
                     runCatching { adapter!!.cancelDiscovery() }
                     socket.connect() // bloquea; lanza excepción si el device no ofrece el servicio
-                    onConnected(socket, device)
+                    serveConnection(socket, deviceName(device))
+                    if (scope.isActive) onState?.invoke(Transport.State.Searching)
                     return@launch
                 } catch (e: Exception) {
                     Log.d(TAG, "No conectó a ${deviceName(device)}: ${e.message}")
@@ -170,33 +199,6 @@ class BluetoothTransport(context: Context) : Transport {
                 onState?.invoke(
                     Transport.State.Error("No se encontró un receptor NotiRelay entre los dispositivos emparejados.")
                 )
-            }
-        }
-    }
-
-    private fun onConnected(socket: BluetoothSocket, device: BluetoothDevice) {
-        clientSocket = socket
-        val writer = BufferedWriter(OutputStreamWriter(socket.outputStream))
-        clientWriter = writer
-        onState?.invoke(Transport.State.Connected(deviceName(device)))
-
-        scope.launch {
-            try {
-                while (scope.isActive && socket.isConnected) {
-                    val payload = outbox.poll()
-                    if (payload != null) {
-                        writer.write(payload.toJson())
-                        writer.write("\n")
-                        writer.flush()
-                    } else {
-                        Thread.sleep(100)
-                    }
-                }
-            } catch (e: Exception) {
-                Log.e(TAG, "Error del emisor Bluetooth", e)
-                clientSocket = null
-                clientWriter = null
-                if (scope.isActive) onState?.invoke(Transport.State.Searching)
             }
         }
     }

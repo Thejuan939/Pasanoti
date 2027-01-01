@@ -1,14 +1,17 @@
 package com.example.notirelay.transport
 
-import com.example.notirelay.model.NotificationPayload
+import com.example.notirelay.model.Envelope
 
 /**
  * Abstracción del canal de comunicación entre los dos celulares.
  *
- * Hoy existe una única implementación: [WifiTransport] (sockets TCP sobre la
- * red local, con descubrimiento automático por NSD). Mañana se puede añadir
- * un BluetoothTransport que implemente esta misma interfaz sin tocar el resto
- * de la app (servicios, UI, modelo).
+ * El canal es BIDIRECCIONAL: el emisor envía notificaciones al receptor, y el
+ * receptor puede enviar peticiones de acción de vuelta al emisor (para ejecutar
+ * acciones o responder). Todos los mensajes viajan envueltos en [Envelope],
+ * uno por línea JSON.
+ *
+ * Implementaciones: [WifiTransport] (NSD + sockets TCP) y [BluetoothTransport]
+ * (RFCOMM). Añadir un transporte nuevo no obliga a tocar servicios ni UI.
  */
 interface Transport {
 
@@ -30,12 +33,12 @@ interface Transport {
     /** Detiene el transporte y libera recursos. */
     fun stop()
 
-    /** Envía una notificación al peer. Solo tiene efecto en rol SENDER. */
-    fun send(payload: NotificationPayload)
+    /** Envía un mensaje al peer (notificación si SENDER, acción si RECEIVER). */
+    fun send(envelope: Envelope)
 
     /** Callback: cambió el estado de la conexión. */
     var onState: ((State) -> Unit)?
 
-    /** Callback: llegó una notificación (solo en rol RECEIVER). */
-    var onReceive: ((NotificationPayload) -> Unit)?
+    /** Callback: llegó un mensaje del peer. */
+    var onMessage: ((Envelope) -> Unit)?
 }

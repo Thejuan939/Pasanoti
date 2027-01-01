@@ -21,6 +21,9 @@ Funciones extra:
 
 - **Filtro de apps** (lado emisor): elige qué apps reenviar.
 - **Historial** (lado receptor): últimas 200 notificaciones recibidas.
+- **Acciones remotas**: las acciones de la notificación (p. ej. "Responder",
+  "Marcar como leído") aparecen como botones en el receptor y se ejecutan de
+  vuelta en el emisor, incluida la **respuesta con texto** (RemoteInput).
 
 ## Cómo funciona
 
@@ -59,6 +62,23 @@ La selección se guarda en el dispositivo.
 
 Botón **"Ver historial recibido"** → lista de las últimas 200 notificaciones
 recibidas (app, título, texto, hora y dispositivo origen), con botón para limpiarlo.
+
+### Acciones remotas
+
+Cuando una notificación del emisor tiene acciones (responder, marcar como leído,
+etc.), el receptor las muestra como botones en la notificación espejo:
+
+1. El emisor envía el **texto de cada botón y su índice** (el `PendingIntent` real
+   no viaja: pertenece al sistema del emisor).
+2. Al pulsar un botón en el receptor, este manda al emisor una petición
+   "ejecuta la acción N de la notificación X" por el mismo canal (ahora **bidireccional**).
+3. El emisor dispara el `PendingIntent` correspondiente en su propio sistema.
+4. Para acciones de **respuesta con texto** (RemoteInput), el receptor abre un
+   campo de texto; lo escrito se envía al emisor, que responde por ti.
+
+El canal bidireccional funciona igual sobre WiFi y Bluetooth. El emisor debe
+seguir en ejecución (su servicio en primer plano lo mantiene activo) para poder
+ejecutar las acciones.
 
 ## Requisitos de uso
 
@@ -109,15 +129,20 @@ Con Android Studio o el SDK instalado:
 ```
 app/src/main/java/com/example/notirelay/
 ├── core/
-│   ├── RelayManager.kt           Coordina transporte, rol y estado (singleton)
+│   ├── RelayManager.kt           Coordina transporte, rol, estado y enrutado de mensajes
 │   ├── Prefs.kt                  Tipo de transporte y filtro de apps (SharedPreferences)
-│   └── HistoryStore.kt           Historial de notificaciones recibidas (máx 200)
-├── model/NotificationPayload.kt  Modelo serializable (JSON) de una notificación
+│   ├── HistoryStore.kt           Historial de notificaciones recibidas (máx 200)
+│   ├── ActiveNotifications.kt    Notificaciones activas del emisor (para ejecutar acciones)
+│   └── ActionExecutor.kt         Dispara el PendingIntent de una acción en el emisor
+├── model/
+│   ├── NotificationPayload.kt    Notificación + sus acciones (modelo serializable)
+│   └── Envelope.kt               Sobre del protocolo bidireccional (notificación / acción)
 ├── service/
 │   ├── NotiListenerService.kt    Captura notificaciones del sistema (emisor) + filtro
-│   └── RelayForegroundService.kt Mantiene viva la conexión, re-publica y guarda historial
+│   ├── RelayForegroundService.kt Mantiene la conexión, re-publica con botones y guarda historial
+│   └── ActionReceiver.kt         Recibe los taps de acción en el receptor
 ├── transport/
-│   ├── Transport.kt              Interfaz de transporte (abstracción)
+│   ├── Transport.kt              Interfaz de transporte bidireccional (abstracción)
 │   ├── WifiTransport.kt          Implementación WiFi (NSD + sockets TCP)
 │   └── BluetoothTransport.kt     Implementación Bluetooth (RFCOMM)
 └── ui/

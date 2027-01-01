@@ -81,5 +81,10 @@
             android:exported="false"
             android:foregroundServiceType="dataSync|connectedDevice" />
 
+        <!-- Recibe los taps sobre los botones de acción de las notif. espejo -->
+        <receiver
+            android:name=".service.ActionReceiver"
+            android:exported="false" />
+
     </application>
 </manifest>

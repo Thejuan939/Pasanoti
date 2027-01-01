@@ -5,7 +5,7 @@ import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.Build
 import android.util.Log
-import com.example.notirelay.model.NotificationPayload
+import com.example.notirelay.model.Envelope
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -23,19 +23,16 @@ import java.net.Socket
 import java.util.concurrent.ConcurrentLinkedQueue
 
 /**
- * Transporte sobre red local WiFi.
+ * Transporte sobre red local WiFi, BIDIRECCIONAL.
  *
  *  - RECEPTOR: abre un ServerSocket en un puerto libre y lo publica vía NSD
- *    (Network Service Discovery) con el tipo de servicio [SERVICE_TYPE].
- *    Queda escuchando conexiones entrantes y, por cada línea JSON recibida,
- *    reconstruye la notificación.
+ *    (Network Service Discovery). Acepta la conexión y, sobre el mismo socket,
+ *    lee notificaciones entrantes y escribe peticiones de acción salientes.
  *
- *  - EMISOR: usa NSD para descubrir automáticamente al receptor en la misma
- *    red, resuelve su IP/puerto y abre un socket cliente. Las notificaciones
- *    capturadas se encolan y se envían como líneas JSON.
+ *  - EMISOR: descubre al receptor por NSD, abre un socket cliente y, sobre él,
+ *    escribe notificaciones y lee peticiones de acción del receptor.
  *
- * El protocolo es deliberadamente simple: una notificación = una línea de
- * texto JSON terminada en '\n'.
+ * Protocolo: un [Envelope] JSON por línea, terminada en '\n', en ambos sentidos.
  */
 class WifiTransport(context: Context) : Transport {
 
@@ -45,20 +42,22 @@ class WifiTransport(context: Context) : Transport {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     override var onState: ((Transport.State) -> Unit)? = null
-    override var onReceive: ((NotificationPayload) -> Unit)? = null
+    override var onMessage: ((Envelope) -> Unit)? = null
 
     private var role: Transport.Role? = null
 
-    // --- Lado receptor ---
     private var serverSocket: ServerSocket? = null
     private var registrationListener: NsdManager.RegistrationListener? = null
-
-    // --- Lado emisor ---
     private var discoveryListener: NsdManager.DiscoveryListener? = null
-    private var clientSocket: Socket? = null
-    private var clientWriter: BufferedWriter? = null
-    private val outbox = ConcurrentLinkedQueue<NotificationPayload>()
-    private var senderJob: Job? = null
+
+    @Volatile
+    private var activeSocket: Socket? = null
+    @Volatile
+    private var writer: BufferedWriter? = null
+
+    // Mensajes pendientes de envío (funciona para ambos roles).
+    private val outbox = ConcurrentLinkedQueue<Envelope>()
+    private var connectJob: Job? = null
 
     override fun start(role: Transport.Role) {
         this.role = role
@@ -73,20 +72,67 @@ class WifiTransport(context: Context) : Transport {
         runCatching { discoveryListener?.let { nsdManager.stopServiceDiscovery(it) } }
         registrationListener = null
         discoveryListener = null
+        runCatching { writer?.close() }
+        runCatching { activeSocket?.close() }
         runCatching { serverSocket?.close() }
-        runCatching { clientWriter?.close() }
-        runCatching { clientSocket?.close() }
+        writer = null
+        activeSocket = null
         serverSocket = null
-        clientSocket = null
-        clientWriter = null
-        senderJob?.cancel()
+        connectJob?.cancel()
         scope.coroutineContext.cancel()
         onState?.invoke(Transport.State.Idle)
     }
 
-    override fun send(payload: NotificationPayload) {
-        if (role != Transport.Role.SENDER) return
-        outbox.add(payload)
+    override fun send(envelope: Envelope) {
+        outbox.add(envelope)
+    }
+
+    /**
+     * Gestiona una conexión establecida: lanza el bucle lector (entrega cada
+     * Envelope por onMessage) y el bucle escritor (vacía la cola outbox).
+     * Vale para emisor y receptor porque el canal es simétrico.
+     */
+    private fun serveConnection(socket: Socket, peerName: String) {
+        activeSocket = socket
+        val w = BufferedWriter(OutputStreamWriter(socket.getOutputStream()))
+        writer = w
+        onState?.invoke(Transport.State.Connected(peerName))
+
+        // Escritor
+        scope.launch {
+            try {
+                while (scope.isActive && !socket.isClosed) {
+                    val msg = outbox.poll()
+                    if (msg != null) {
+                        w.write(msg.toJson())
+                        w.write("\n")
+                        w.flush()
+                    } else {
+                        Thread.sleep(80)
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Escritor detenido: ${e.message}")
+            }
+        }
+
+        // Lector (en esta corrutina)
+        try {
+            val reader = BufferedReader(InputStreamReader(socket.getInputStream()))
+            while (scope.isActive) {
+                val line = reader.readLine() ?: break
+                if (line.isBlank()) continue
+                Envelope.fromJson(line)?.let { onMessage?.invoke(it) }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Lector detenido: ${e.message}")
+        } finally {
+            runCatching { socket.close() }
+            if (activeSocket === socket) {
+                activeSocket = null
+                writer = null
+            }
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -96,39 +142,23 @@ class WifiTransport(context: Context) : Transport {
         onState?.invoke(Transport.State.Advertising)
         scope.launch {
             try {
-                val server = ServerSocket(0) // puerto libre asignado por el SO
+                val server = ServerSocket(0)
                 serverSocket = server
                 registerService(server.localPort)
 
                 while (scope.isActive && !server.isClosed) {
                     val socket = server.accept()
-                    handleIncoming(socket)
+                    val peer = socket.inetAddress?.hostAddress ?: "emisor"
+                    scope.launch {
+                        serveConnection(socket, peer)
+                        if (scope.isActive) onState?.invoke(Transport.State.Advertising)
+                    }
                 }
             } catch (e: Exception) {
                 if (scope.isActive) {
                     Log.e(TAG, "Receiver error", e)
                     onState?.invoke(Transport.State.Error(e.message ?: "Error del receptor"))
                 }
-            }
-        }
-    }
-
-    private fun handleIncoming(socket: Socket) {
-        scope.launch {
-            val peer = socket.inetAddress?.hostAddress ?: "desconocido"
-            onState?.invoke(Transport.State.Connected(peer))
-            try {
-                val reader = BufferedReader(InputStreamReader(socket.getInputStream()))
-                while (scope.isActive) {
-                    val line = reader.readLine() ?: break
-                    if (line.isBlank()) continue
-                    NotificationPayload.fromJson(line)?.let { onReceive?.invoke(it) }
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "Conexión entrante cerrada: ${e.message}")
-            } finally {
-                runCatching { socket.close() }
-                if (scope.isActive) onState?.invoke(Transport.State.Advertising)
             }
         }
     }
@@ -199,45 +229,25 @@ class WifiTransport(context: Context) : Transport {
             override fun onServiceResolved(info: NsdServiceInfo) {
                 val host = info.host
                 val port = info.port
-                if (host != null && clientSocket == null) {
+                if (host != null && activeSocket == null) {
                     connectTo(host, port)
                 }
             }
         }
-        // En API 34+ resolveService está deprecado a favor de registerServiceInfoCallback,
-        // pero resolveService sigue funcionando y mantiene compatibilidad con minSdk 24.
         @Suppress("DEPRECATION")
         nsdManager.resolveService(service, resolveListener)
     }
 
     private fun connectTo(host: InetAddress, port: Int) {
-        senderJob?.cancel()
-        senderJob = scope.launch {
+        connectJob?.cancel()
+        connectJob = scope.launch {
             try {
                 val socket = Socket(host, port)
-                clientSocket = socket
-                val writer = BufferedWriter(OutputStreamWriter(socket.getOutputStream()))
-                clientWriter = writer
-                onState?.invoke(Transport.State.Connected(host.hostAddress ?: "receptor"))
-
-                // Bucle de envío: vacía la cola de salida continuamente.
-                while (scope.isActive && !socket.isClosed) {
-                    val payload = outbox.poll()
-                    if (payload != null) {
-                        writer.write(payload.toJson())
-                        writer.write("\n")
-                        writer.flush()
-                    } else {
-                        Thread.sleep(100)
-                    }
-                }
+                serveConnection(socket, host.hostAddress ?: "receptor")
+                if (scope.isActive) onState?.invoke(Transport.State.Searching)
             } catch (e: Exception) {
                 Log.e(TAG, "Error del emisor", e)
-                clientSocket = null
-                clientWriter = null
-                if (scope.isActive) {
-                    onState?.invoke(Transport.State.Searching)
-                }
+                if (scope.isActive) onState?.invoke(Transport.State.Searching)
             }
         }
     }
