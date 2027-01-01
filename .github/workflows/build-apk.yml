@@ -33,9 +33,41 @@ jobs:
       - name: Build debug APK
         run: ./gradlew assembleDebug --stacktrace
 
-      - name: Upload APK
+      - name: Renombrar APK con nombre claro
+        run: |
+          mkdir -p dist
+          cp app/build/outputs/apk/debug/app-debug.apk "dist/NotiRelay-debug.apk"
+
+      - name: Upload APK (artefacto)
         uses: actions/upload-artifact@v4
         with:
           name: notirelay-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
+          path: dist/NotiRelay-debug.apk
           if-no-files-found: error
+
+  # Publica el APK como Release descargable. Solo en push a main.
+  release:
+    needs: build
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Descargar el APK del job de build
+        uses: actions/download-artifact@v4
+        with:
+          name: notirelay-debug-apk
+          path: dist
+
+      - name: Publicar/actualizar Release "latest"
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: NotiRelay — último APK
+          body: |
+            APK de debug de NotiRelay generado automáticamente desde `main`.
+
+            - Commit: ${{ github.sha }}
+            - Descarga el archivo **NotiRelay-debug.apk** de abajo e instálalo en los dos celulares.
+          files: dist/NotiRelay-debug.apk
+          make_latest: true
